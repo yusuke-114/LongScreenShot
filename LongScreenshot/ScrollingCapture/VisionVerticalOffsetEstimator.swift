@@ -251,11 +251,11 @@ private struct PixelRowOffsetEstimator {
         var present: [Int] = []
         var matched: [Int] = []
         for row in rows {
-            if !present.contains(where: { isAlike(currentPixels, row, currentPixels, $0, tolerance: Self.tolerance, maxBadColumns: 0) }) {
+            if !present.contains(where: { Self.isAlike(currentPixels, row, currentPixels, $0, tolerance: Self.tolerance, maxBadColumns: 0) }) {
                 present.append(row)
             }
-            if isAlike(currentPixels, row, previousPixels, row + offset, tolerance: Self.tolerance, maxBadColumns: Self.maxOutlierColumns),
-               !matched.contains(where: { isAlike(currentPixels, row, currentPixels, $0, tolerance: Self.tolerance, maxBadColumns: 0) }) {
+            if Self.isAlike(currentPixels, row, previousPixels, row + offset, tolerance: Self.tolerance, maxBadColumns: Self.maxOutlierColumns),
+               !matched.contains(where: { Self.isAlike(currentPixels, row, currentPixels, $0, tolerance: Self.tolerance, maxBadColumns: 0) }) {
                 matched.append(row)
             }
         }
@@ -328,7 +328,7 @@ private struct PixelRowOffsetEstimator {
         var madSum = 0.0
         for row in rows {
             madSum += rowMAD(row, row + offset)
-            guard isAlike(
+            guard Self.isAlike(
                 currentPixels,
                 row,
                 previousPixels,
@@ -340,14 +340,31 @@ private struct PixelRowOffsetEstimator {
             }
             matchedCount += 1
             if distinct.count < Self.minimumDistinctMatches,
-               !distinct.contains(where: { isAlike(currentPixels, row, currentPixels, $0, tolerance: 6, maxBadColumns: 0) }) {
+               !distinct.contains(where: { Self.isAlike(currentPixels, row, currentPixels, $0, tolerance: 6, maxBadColumns: 0) }) {
                 distinct.append(row)
             }
         }
         return (matchedCount, distinct.count, madSum / Double(rows.count))
     }
 
-    private func isAlike(
+    private func rowMAD(_ row: Int, _ otherRow: Int) -> Double {
+        let start = row * Self.bytesPerRow
+        let otherStart = otherRow * Self.bytesPerRow
+        var total = 0
+        currentPixels.withUnsafeBufferPointer { lhs in
+            previousPixels.withUnsafeBufferPointer { rhs in
+                for column in 0..<Self.sampledColumns {
+                    let base = column * 4
+                    total += Int(Self.absDiff(lhs[start + base], rhs[otherStart + base]))
+                    total += Int(Self.absDiff(lhs[start + base + 1], rhs[otherStart + base + 1]))
+                    total += Int(Self.absDiff(lhs[start + base + 2], rhs[otherStart + base + 2]))
+                }
+            }
+        }
+        return Double(total) / Double(Self.sampledColumns * 3)
+    }
+
+    private static func isAlike(
         _ pixels: [UInt8],
         _ row: Int,
         _ otherPixels: [UInt8],
@@ -355,17 +372,16 @@ private struct PixelRowOffsetEstimator {
         tolerance: UInt8,
         maxBadColumns: Int
     ) -> Bool {
-        let start = row * Self.bytesPerRow
-        let otherStart = otherRow * Self.bytesPerRow
+        let start = row * bytesPerRow
+        let otherStart = otherRow * bytesPerRow
         var badColumns = 0
         return pixels.withUnsafeBufferPointer { lhs in
             otherPixels.withUnsafeBufferPointer { rhs in
-                for column in 0..<Self.sampledColumns {
+                for column in 0..<sampledColumns {
                     let base = column * 4
-                    let rDiff = absDiff(lhs[start + base], rhs[otherStart + base])
-                    let gDiff = absDiff(lhs[start + base + 1], rhs[otherStart + base + 1])
-                    let bDiff = absDiff(lhs[start + base + 2], rhs[otherStart + base + 2])
-                    if rDiff > tolerance || gDiff > tolerance || bDiff > tolerance {
+                    if absDiff(lhs[start + base], rhs[otherStart + base]) > tolerance
+                        || absDiff(lhs[start + base + 1], rhs[otherStart + base + 1]) > tolerance
+                        || absDiff(lhs[start + base + 2], rhs[otherStart + base + 2]) > tolerance {
                         badColumns += 1
                         if badColumns > maxBadColumns {
                             return false
@@ -377,24 +393,7 @@ private struct PixelRowOffsetEstimator {
         }
     }
 
-    private func rowMAD(_ row: Int, _ otherRow: Int) -> Double {
-        let start = row * Self.bytesPerRow
-        let otherStart = otherRow * Self.bytesPerRow
-        var total = 0
-        currentPixels.withUnsafeBufferPointer { lhs in
-            previousPixels.withUnsafeBufferPointer { rhs in
-                for column in 0..<Self.sampledColumns {
-                    let base = column * 4
-                    total += Int(absDiff(lhs[start + base], rhs[otherStart + base]))
-                    total += Int(absDiff(lhs[start + base + 1], rhs[otherStart + base + 1]))
-                    total += Int(absDiff(lhs[start + base + 2], rhs[otherStart + base + 2]))
-                }
-            }
-        }
-        return Double(total) / Double(Self.sampledColumns * 3)
-    }
-
-    private func absDiff(_ a: UInt8, _ b: UInt8) -> UInt8 {
+    private static func absDiff(_ a: UInt8, _ b: UInt8) -> UInt8 {
         a > b ? a - b : b - a
     }
 
@@ -412,7 +411,7 @@ private struct PixelRowOffsetEstimator {
     ) -> (top: Int, bottom: Int) {
         let maxBand = height / 4
         var top = 0
-        while top < maxBand && isStaticRow(top, current: current, previous: previous) {
+        while top < maxBand && isAlike(current, top, previous, top, tolerance: staticRowTolerance, maxBadColumns: 1) {
             top += 1
         }
         if !bandHasTexture(from: 0, to: top, pixels: current) {
@@ -420,7 +419,7 @@ private struct PixelRowOffsetEstimator {
         }
 
         var bottom = 0
-        while bottom < maxBand && isStaticRow(height - 1 - bottom, current: current, previous: previous) {
+        while bottom < maxBand && isAlike(current, height - 1 - bottom, previous, height - 1 - bottom, tolerance: staticRowTolerance, maxBadColumns: 1) {
             bottom += 1
         }
         if !bandHasTexture(from: height - bottom, to: height, pixels: current) {
@@ -429,53 +428,12 @@ private struct PixelRowOffsetEstimator {
         return (top, bottom)
     }
 
-    private static func isStaticRow(_ row: Int, current: [UInt8], previous: [UInt8]) -> Bool {
-        let start = row * bytesPerRow
-        var badColumns = 0
-        return current.withUnsafeBufferPointer { lhs in
-            previous.withUnsafeBufferPointer { rhs in
-                for column in 0..<sampledColumns {
-                    let base = start + column * 4
-                    let r = lhs[base] > rhs[base] ? lhs[base] - rhs[base] : rhs[base] - lhs[base]
-                    let g = lhs[base + 1] > rhs[base + 1] ? lhs[base + 1] - rhs[base + 1] : rhs[base + 1] - lhs[base + 1]
-                    let b = lhs[base + 2] > rhs[base + 2] ? lhs[base + 2] - rhs[base + 2] : rhs[base + 2] - lhs[base + 2]
-                    if r > staticRowTolerance || g > staticRowTolerance || b > staticRowTolerance {
-                        badColumns += 1
-                        if badColumns > 1 {
-                            return false
-                        }
-                    }
-                }
-                return true
-            }
-        }
-    }
-
     private static func bandHasTexture(from start: Int, to end: Int, pixels: [UInt8]) -> Bool {
         guard end - start >= 2 else {
             return false
         }
-        let refStart = start * bytesPerRow
-        return pixels.withUnsafeBufferPointer { buffer in
-            for row in (start + 1)..<end {
-                let rowStart = row * bytesPerRow
-                for column in 0..<sampledColumns {
-                    let base = column * 4
-                    let r = buffer[rowStart + base] > buffer[refStart + base]
-                        ? buffer[rowStart + base] - buffer[refStart + base]
-                        : buffer[refStart + base] - buffer[rowStart + base]
-                    let g = buffer[rowStart + base + 1] > buffer[refStart + base + 1]
-                        ? buffer[rowStart + base + 1] - buffer[refStart + base + 1]
-                        : buffer[refStart + base + 1] - buffer[rowStart + base + 1]
-                    let b = buffer[rowStart + base + 2] > buffer[refStart + base + 2]
-                        ? buffer[rowStart + base + 2] - buffer[refStart + base + 2]
-                        : buffer[refStart + base + 2] - buffer[rowStart + base + 2]
-                    if r > 8 || g > 8 || b > 8 {
-                        return true
-                    }
-                }
-            }
-            return false
+        return ((start + 1)..<end).contains {
+            !isAlike(pixels, $0, pixels, start, tolerance: 8, maxBadColumns: 0)
         }
     }
 

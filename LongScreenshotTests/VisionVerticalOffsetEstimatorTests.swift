@@ -260,36 +260,39 @@ struct VisionVerticalOffsetEstimatorTests {
 
     /// Paints a textured sticky header over the top `rows` rows of `image`.
     private func withTexturedHeader(_ image: CGImage, rows: Int) -> CGImage {
-        let width = image.width
-        let height = image.height
-        var bytes = [UInt8](repeating: 0, count: width * height * 4)
-        bytes.withUnsafeMutableBytes { buffer in
-            let context = CGContext(
-                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
-                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-            )!
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        }
-        for row in 0..<rows {
-            for column in 0..<width {
-                let offset = (row * width + column) * 4
-                bytes[offset] = UInt8((row * 29 + column * 11) % 200)
-                bytes[offset + 1] = UInt8((row * 17 + column * 5) % 180)
-                bytes[offset + 2] = 210
-                bytes[offset + 3] = 255
+        editingPixels(of: image) { bytes, width, _ in
+            for row in 0..<rows {
+                for column in 0..<width {
+                    let offset = (row * width + column) * 4
+                    bytes[offset] = UInt8((row * 29 + column * 11) % 200)
+                    bytes[offset + 1] = UInt8((row * 17 + column * 5) % 180)
+                    bytes[offset + 2] = 210
+                    bytes[offset + 3] = 255
+                }
             }
         }
-        let context = CGContext(
-            data: &bytes, width: width, height: height, bitsPerComponent: 8,
-            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        )!
-        return context.makeImage()!
     }
 
     /// Paints a textured sticky footer over the bottom `rows` rows of `image`.
     private func withTexturedFooter(_ image: CGImage, rows: Int) -> CGImage {
+        editingPixels(of: image) { bytes, width, height in
+            for index in 0..<rows {
+                let row = height - rows + index
+                for column in 0..<width {
+                    let offset = (row * width + column) * 4
+                    bytes[offset] = UInt8((index * 23 + column * 13) % 190)
+                    bytes[offset + 1] = UInt8(90 + (index * 11) % 100)
+                    bytes[offset + 2] = UInt8((column * 7) % 220)
+                    bytes[offset + 3] = 255
+                }
+            }
+        }
+    }
+
+    private func editingPixels(
+        of image: CGImage,
+        _ edit: (inout [UInt8], Int, Int) -> Void
+    ) -> CGImage {
         let width = image.width
         let height = image.height
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
@@ -301,16 +304,7 @@ struct VisionVerticalOffsetEstimatorTests {
             )!
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
-        for index in 0..<rows {
-            let row = height - rows + index
-            for column in 0..<width {
-                let offset = (row * width + column) * 4
-                bytes[offset] = UInt8((index * 23 + column * 13) % 190)
-                bytes[offset + 1] = UInt8(90 + (index * 11) % 100)
-                bytes[offset + 2] = UInt8((column * 7) % 220)
-                bytes[offset + 3] = 255
-            }
-        }
+        edit(&bytes, width, height)
         let context = CGContext(
             data: &bytes, width: width, height: height, bitsPerComponent: 8,
             bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
