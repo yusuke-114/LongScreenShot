@@ -81,7 +81,7 @@ final class ScrollingCaptureTileStore {
 
     private func append(_ frame: RGBAFrame) throws {
         let url = directory.appendingPathComponent(String(format: "%05d.rgba", tiles.count))
-        try Data(frame.pixels).write(to: url, options: .atomic)
+        try Data(frame.pixels).write(to: url)
         preview.append(frame.image, newHeight: height + frame.height)
         tiles.append(ScrollingCaptureRawTile(url: url, height: frame.height))
         height += frame.height

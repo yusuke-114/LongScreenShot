@@ -145,6 +145,62 @@ struct VisionVerticalOffsetEstimatorTests {
         #expect(offset == nil)
     }
 
+    /// Even when Vision cannot align a translucent window, tolerant row
+    /// matching must recover the real downward scroll distance.
+    @Test func pixelFallbackRecoversScrollOverATranslucentBackdrop() {
+        let estimator = VisionVerticalOffsetEstimator(registrar: UnavailableTranslationRegistrar())
+
+        let offset = estimator.estimateDownwardOffset(
+            from: translucentFrame(top: 47),
+            to: translucentFrame(top: 0)
+        )
+
+        #expect(offset == 47)
+    }
+
+    /// A sticky header and footer stay put at offset 0; masking those static
+    /// bands lets the fallback match the scrolling content in between.
+    @Test func pixelFallbackHandlesStickyHeaderAndFooter() {
+        let page = SyntheticPage(width: Self.width, height: 600)
+        let estimator = VisionVerticalOffsetEstimator(registrar: UnavailableTranslationRegistrar())
+
+        let current = withTexturedFooter(
+            withTexturedHeader(page.frame(top: 47, height: Self.viewportHeight).image, rows: 22),
+            rows: 20
+        )
+        let previous = withTexturedFooter(
+            withTexturedHeader(page.frame(top: 0, height: Self.viewportHeight).image, rows: 22),
+            rows: 20
+        )
+
+        #expect(estimator.estimateDownwardOffset(from: current, to: previous) == 47)
+    }
+
+    /// A thin scrollbar thumb shifts independently along the right edge and
+    /// must not prevent the row fallback from finding the scroll offset.
+    @Test func pixelFallbackToleratesAMovingScrollbar() {
+        let page = SyntheticPage(width: Self.width, height: 600)
+        let estimator = VisionVerticalOffsetEstimator(registrar: UnavailableTranslationRegistrar())
+
+        let current = withScrollbar(page.frame(top: 47, height: Self.viewportHeight).image, width: 8, thumbTop: 40, thumbHeight: 24)
+        let previous = withScrollbar(page.frame(top: 0, height: Self.viewportHeight).image, width: 8, thumbTop: 14, thumbHeight: 24)
+
+        #expect(estimator.estimateDownwardOffset(from: current, to: previous) == 47)
+    }
+
+    /// Minor rounding drift from Vision (1–2 rows off) should be snapped to
+    /// the pixel-exact offset within the ±3 row refinement window.
+    @Test func aVisionOffsetTwoRowsOffOverATranslucentBackdropIsRefined() {
+        let estimator = VisionVerticalOffsetEstimator(registrar: FixedTranslationRegistrar(y: 49))
+
+        let offset = estimator.estimateDownwardOffset(
+            from: translucentFrame(top: 47),
+            to: translucentFrame(top: 0)
+        )
+
+        #expect(offset == 47)
+    }
+
     /// Captured surfaces often pad their rows; the signatures must step by the
     /// image's real stride rather than by its width.
     @Test func paddedRowsAreReadAtTheirRealStride() {
@@ -199,6 +255,82 @@ struct VisionVerticalOffsetEstimatorTests {
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         context.setFillColor(CGColor(red: 0.2, green: 0.3, blue: 0.9, alpha: 1))
         context.fill(CGRect(x: 0, y: image.height - rows, width: image.width, height: rows))
+        return context.makeImage()!
+    }
+
+    /// Paints a textured sticky header over the top `rows` rows of `image`.
+    private func withTexturedHeader(_ image: CGImage, rows: Int) -> CGImage {
+        let width = image.width
+        let height = image.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        bytes.withUnsafeMutableBytes { buffer in
+            let context = CGContext(
+                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            )!
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        for row in 0..<rows {
+            for column in 0..<width {
+                let offset = (row * width + column) * 4
+                bytes[offset] = UInt8((row * 29 + column * 11) % 200)
+                bytes[offset + 1] = UInt8((row * 17 + column * 5) % 180)
+                bytes[offset + 2] = 210
+                bytes[offset + 3] = 255
+            }
+        }
+        let context = CGContext(
+            data: &bytes, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        return context.makeImage()!
+    }
+
+    /// Paints a textured sticky footer over the bottom `rows` rows of `image`.
+    private func withTexturedFooter(_ image: CGImage, rows: Int) -> CGImage {
+        let width = image.width
+        let height = image.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        bytes.withUnsafeMutableBytes { buffer in
+            let context = CGContext(
+                data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            )!
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        for index in 0..<rows {
+            let row = height - rows + index
+            for column in 0..<width {
+                let offset = (row * width + column) * 4
+                bytes[offset] = UInt8((index * 23 + column * 13) % 190)
+                bytes[offset + 1] = UInt8(90 + (index * 11) % 100)
+                bytes[offset + 2] = UInt8((column * 7) % 220)
+                bytes[offset + 3] = 255
+            }
+        }
+        let context = CGContext(
+            data: &bytes, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        return context.makeImage()!
+    }
+
+    /// Paints a scrollbar track and thumb along the right edge of `image`.
+    private func withScrollbar(_ image: CGImage, width barWidth: Int, thumbTop: Int, thumbHeight: Int) -> CGImage {
+        let context = CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+            bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.setFillColor(CGColor(red: 0.94, green: 0.94, blue: 0.94, alpha: 1))
+        context.fill(CGRect(x: image.width - barWidth, y: 0, width: barWidth, height: image.height))
+        context.setFillColor(CGColor(red: 0.55, green: 0.55, blue: 0.57, alpha: 1))
+        context.fill(CGRect(x: image.width - barWidth, y: image.height - thumbTop - thumbHeight, width: barWidth, height: thumbHeight))
         return context.makeImage()!
     }
 

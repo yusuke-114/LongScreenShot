@@ -21,6 +21,9 @@ final class ScreenRegionCaptureService: NSObject, ScreenRegionCapturing, SCStrea
     private var latestSurface: CapturedSurface?
     private var initialFrameHandler: ((ScrollingCaptureFrame) -> Void)?
     private var isDeliveringInitialFrame = false
+    var onContentUpdated: (() -> Void)?
+    private var lastContentNotificationTime: ContinuousClock.Instant?
+    private static let contentNotificationInterval: Duration = .milliseconds(80)
     private let streamOutputQueue = DispatchQueue(
         label: "com.longscreenshot.scrolling-capture.stream-output",
         qos: .userInitiated
@@ -60,7 +63,7 @@ final class ScreenRegionCaptureService: NSObject, ScreenRegionCapturing, SCStrea
         configuration.height = Int(selection.pixelSize.height)
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-        configuration.queueDepth = 3
+        configuration.queueDepth = 4
         configuration.showsCursor = false
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
@@ -74,6 +77,7 @@ final class ScreenRegionCaptureService: NSObject, ScreenRegionCapturing, SCStrea
         contentFilter = filter
         self.configuration = configuration
         latestSurface = nil
+        lastContentNotificationTime = nil
         isDeliveringInitialFrame = false
         initialFrameHandler = onFrame
         self.stream = stream
@@ -99,6 +103,7 @@ final class ScreenRegionCaptureService: NSObject, ScreenRegionCapturing, SCStrea
         contentFilter = nil
         configuration = nil
         latestSurface = nil
+        lastContentNotificationTime = nil
         initialFrameHandler = nil
         isDeliveringInitialFrame = false
         if let activeStream {
@@ -118,6 +123,19 @@ final class ScreenRegionCaptureService: NSObject, ScreenRegionCapturing, SCStrea
             return
         }
 
+        // Ignore idle heartbeats, blank frames, or suspended notifications so
+        // they do not overwrite the last complete surface or stall stitching.
+        if let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer,
+            createIfNecessary: false
+        ) as? [[SCStreamFrameInfo: Any]],
+           let attachments = attachmentsArray.first,
+           let statusNumber = attachments[.status] as? NSNumber,
+           let status = SCFrameStatus(rawValue: statusNumber.intValue),
+           status != .complete {
+            return
+        }
+
         let surface = CapturedSurface(pixelBuffer: pixelBuffer)
         Task { @MainActor [weak self] in
             self?.receiveStreamSurface(surface, from: stream)
@@ -130,7 +148,11 @@ final class ScreenRegionCaptureService: NSObject, ScreenRegionCapturing, SCStrea
         }
         latestSurface = surface
 
-        guard initialFrameHandler != nil, !isDeliveringInitialFrame else {
+        guard initialFrameHandler != nil else {
+            notifyContentUpdatedIfNeeded()
+            return
+        }
+        guard !isDeliveringInitialFrame else {
             return
         }
         isDeliveringInitialFrame = true
@@ -148,6 +170,19 @@ final class ScreenRegionCaptureService: NSObject, ScreenRegionCapturing, SCStrea
             self.initialFrameHandler = nil
             handler(frame)
         }
+    }
+
+    private func notifyContentUpdatedIfNeeded() {
+        guard let onContentUpdated else {
+            return
+        }
+        let now = ContinuousClock.now
+        if let lastContentNotificationTime,
+           lastContentNotificationTime.duration(to: now) < Self.contentNotificationInterval {
+            return
+        }
+        lastContentNotificationTime = now
+        onContentUpdated()
     }
 
     /// Rasterizes a captured surface off the main actor so scrolling stays smooth.

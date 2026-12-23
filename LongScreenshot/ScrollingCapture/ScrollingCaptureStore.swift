@@ -29,11 +29,14 @@ final class ScrollingCaptureStore {
     private static let manualCaptureDelay: Duration = .milliseconds(50)
     private let captureService: any ScreenRegionCapturing
     private let maximumHeightOverride: Int?
+    private let maximumPendingFrameCount: Int
     private let processor: ScrollingCaptureProcessor
     private var lastAcceptedFrameFingerprint: UInt64?
     private var lastIgnoredFrameFingerprint: UInt64?
     private var consecutiveChangedIgnoredFrames = 0
     private var completedSnapshot: ScrollingCaptureArtifact?
+    private var manualCaptureTask: Task<Void, Never>?
+    private var manualCaptureGeneration = 0
     private var isManualCapturePending = false
     private var isManualCaptureInFlight = false
     private var queuedScrollActivity = false
@@ -51,16 +54,17 @@ final class ScrollingCaptureStore {
     init(
         captureService: any ScreenRegionCapturing,
         maximumHeight: Int? = nil,
-        maximumPendingFrameCount: Int = 2,
+        maximumPendingFrameCount: Int = 4,
         processingQueue: DispatchQueue? = nil,
         offsetEstimator: (any VerticalOffsetEstimating)? = nil
     ) {
         self.captureService = captureService
         maximumHeightOverride = maximumHeight
+        self.maximumPendingFrameCount = max(0, maximumPendingFrameCount)
         let resolvedOffsetEstimator = offsetEstimator ?? VisionVerticalOffsetEstimator()
         processor = ScrollingCaptureProcessor(
             maximumHeight: maximumHeight ?? ScrollingCaptureHeightLimit.maximumHeight,
-            maximumPendingFrameCount: maximumPendingFrameCount,
+            maximumPendingFrameCount: self.maximumPendingFrameCount,
             processingQueue: processingQueue,
             offsetEstimator: resolvedOffsetEstimator
         )
@@ -83,6 +87,7 @@ final class ScrollingCaptureStore {
             throw ScrollingCaptureError.maximumHeightReached
         }
 
+        cancelManualCaptureTask()
         processor.start(maximumHeight: maximumHeight)
         completedSnapshot = nil
         message = nil
@@ -116,6 +121,7 @@ final class ScrollingCaptureStore {
             return
         }
 
+        cancelManualCaptureTask()
         captureService.stopCapture()
         phase = .processing
         processor.finish { [weak self] snapshot in
@@ -143,7 +149,7 @@ final class ScrollingCaptureStore {
             return
         }
 
-        if outstandingFrameCount >= 2 {
+        if outstandingFrameCount >= maximumOutstandingFrameCount {
             queuedScrollActivity = true
             return
         }
@@ -156,31 +162,50 @@ final class ScrollingCaptureStore {
     }
 
     private func scheduleManualCapture() {
+        manualCaptureTask?.cancel()
+        let taskGeneration = manualCaptureGeneration
         isManualCapturePending = true
-        Task { @MainActor [weak self] in
+        manualCaptureTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: Self.manualCaptureDelay)
             } catch {
                 return
             }
-            guard let self else {
+            guard let self,
+                  !Task.isCancelled,
+                  self.manualCaptureGeneration == taskGeneration else {
                 return
             }
+            self.manualCaptureTask = nil
             self.isManualCapturePending = false
             guard self.phase == .capturing else {
                 return
             }
             self.isManualCaptureInFlight = true
             defer {
-                self.isManualCaptureInFlight = false
-                self.resumeCaptureAfterProcessingIfNeeded()
+                if self.manualCaptureGeneration == taskGeneration {
+                    self.isManualCaptureInFlight = false
+                    self.resumeCaptureAfterProcessingIfNeeded()
+                }
             }
 
-            guard let frame = try? await self.captureService.captureFrame() else {
+            guard let frame = try? await self.captureService.captureFrame(),
+                  !Task.isCancelled,
+                  self.manualCaptureGeneration == taskGeneration,
+                  self.phase == .capturing else {
                 return
             }
             self.append(frame)
         }
+    }
+
+    private func cancelManualCaptureTask() {
+        manualCaptureGeneration += 1
+        manualCaptureTask?.cancel()
+        manualCaptureTask = nil
+        isManualCapturePending = false
+        isManualCaptureInFlight = false
+        queuedScrollActivity = false
     }
 
     func completeExport(message: String) {
@@ -194,9 +219,7 @@ final class ScrollingCaptureStore {
 
     func cancelCapture() {
         captureService.stopCapture()
-        isManualCapturePending = false
-        isManualCaptureInFlight = false
-        queuedScrollActivity = false
+        cancelManualCaptureTask()
         outstandingFrameCount = 0
         processor.cancel()
         message = nil
@@ -257,6 +280,7 @@ final class ScrollingCaptureStore {
                 message = error.errorDescription
                 notifyProgressChanged()
             } else if let error = error as? ScrollingCaptureError, error == .maximumHeightReached {
+                cancelManualCaptureTask()
                 captureService.stopCapture()
                 phase = .processing
                 processor.finish { [weak self] snapshot in
@@ -289,11 +313,15 @@ final class ScrollingCaptureStore {
               queuedScrollActivity,
               !isManualCapturePending,
               !isManualCaptureInFlight,
-              outstandingFrameCount < 2 else {
+              outstandingFrameCount < maximumOutstandingFrameCount else {
             return
         }
         queuedScrollActivity = false
         scheduleManualCapture()
+    }
+
+    private var maximumOutstandingFrameCount: Int {
+        max(1, maximumPendingFrameCount)
     }
 
     private func recordAcceptedFrame(_ fingerprint: UInt64) {

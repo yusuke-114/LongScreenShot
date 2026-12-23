@@ -29,7 +29,7 @@ final class ScrollingCaptureProcessor: @unchecked Sendable {
 
     init(
         maximumHeight: Int = ScrollingCaptureHeightLimit.maximumHeight,
-        maximumPendingFrameCount: Int = 2,
+        maximumPendingFrameCount: Int = 4,
         processingQueue: DispatchQueue? = nil,
         offsetEstimator: any VerticalOffsetEstimating
     ) {
@@ -77,6 +77,13 @@ final class ScrollingCaptureProcessor: @unchecked Sendable {
         let activeGeneration = generation
         if isProcessing {
             guard pendingFrames.count < maximumPendingFrameCount else {
+                // Evict an interior frame rather than the newest frame so both
+                // the earliest bridge frame and the latest scroll position stay
+                // available during a fast burst, while keeping 1:1 publishes.
+                if maximumPendingFrameCount > 0, !pendingFrames.isEmpty {
+                    pendingFrames.remove(at: pendingFrames.count / 2)
+                    pendingFrames.append(frame)
+                }
                 stateLock.unlock()
                 publish(.failure(ScrollingCaptureError.scrollingTooFast), generation: activeGeneration)
                 return
@@ -247,7 +254,7 @@ final class ScrollingCaptureProcessor: @unchecked Sendable {
             return (UInt64(image.width) << 32) | UInt64(image.height)
         }
 
-        let sampleCount = min(128, byteCount)
+        let sampleCount = min(512, byteCount)
         let step = max(1, byteCount / sampleCount)
         var fingerprint: UInt64 = 1_469_598_103_934_665_603
         for index in stride(from: 0, to: byteCount, by: step) {
