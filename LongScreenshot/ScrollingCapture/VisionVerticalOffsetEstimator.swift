@@ -191,6 +191,19 @@ private struct PixelRowOffsetEstimator {
         }
         let rows = sampleRows(for: candidate, maximumCount: Self.sampleCount)
         let candidateMatches = matchScore(at: candidate, rows: rows).matchedCount
+        // Vision can answer a whole number of lookalike items for a frame
+        // that barely moved; the rows turn that down as they do their own.
+        let minimumOffset = max(4, height / 10)
+        if hasEnoughDistinctRows,
+           !rows.isEmpty,
+           candidate >= minimumOffset,
+           smallOffsetLinesUp(
+               asWellAs: Double(candidateMatches) / Double(rows.count),
+               meanMAD: meanMAD(at: candidate, rows: rows),
+               below: minimumOffset
+           ) {
+            return nil
+        }
         if candidateMatches < Self.minimumMatchCount(for: rows.count),
            let best = bestOffset(),
            best.offset != candidate,
@@ -260,7 +273,7 @@ private struct PixelRowOffsetEstimator {
         }
 
         guard let candidate = best,
-              !smallOffsetLinesUp(asWellAs: candidate.ratio, below: minimumOffset) else {
+              !smallOffsetLinesUp(asWellAs: candidate.ratio, meanMAD: candidate.meanMAD, below: minimumOffset) else {
             return nil
         }
         let refined = refine(candidate.offset)
@@ -277,18 +290,31 @@ private struct PixelRowOffsetEstimator {
     }
 
     /// Whether the frame lines up at least as well where it was, or a few
-    /// rows from there, as at `ratio`. Items that look alike line up again one
-    /// item further on, so a frame that did not move, or moved too little to
-    /// stitch, would otherwise pass for a scroll of whole items.
-    private func smallOffsetLinesUp(asWellAs ratio: Double, below limit: Int) -> Bool {
+    /// rows from there, as at an offset whose rows matched at `ratio` with
+    /// `meanMAD`. Items that look alike line up again one item further on, so
+    /// a frame that did not move, or moved too little to stitch, would
+    /// otherwise pass for a scroll of whole items. Where as many rows match,
+    /// the closer match wins: items told apart only by a narrow number line
+    /// up less closely a whole item off than at the real scroll.
+    private func smallOffsetLinesUp(asWellAs ratio: Double, meanMAD: Double, below limit: Int) -> Bool {
         for offset in 0..<limit {
             let rows = sampleRows(for: offset, maximumCount: Self.sampleCount)
             guard !rows.isEmpty else {
                 continue
             }
             let minimumRequired = Self.minimumMatchCount(for: rows.count)
-            let matches = matchScore(at: offset, rows: rows, required: minimumRequired).matchedCount
-            if matches >= minimumRequired, Double(matches) / Double(rows.count) >= ratio - 1e-6 {
+            // White space lines up anywhere; only an offset that lines up
+            // different rows is a rival, as for the offsets searched above.
+            let score = matchScore(at: offset, rows: rows, required: minimumRequired)
+            let matches = score.matchedCount
+            guard matches >= minimumRequired, score.distinct >= Self.minimumDistinctMatches else {
+                continue
+            }
+            let smallRatio = Double(matches) / Double(rows.count)
+            if smallRatio > ratio + 1e-6 {
+                return true
+            }
+            if smallRatio >= ratio - 1e-6, self.meanMAD(at: offset, rows: rows) <= meanMAD + 0.5 {
                 return true
             }
         }

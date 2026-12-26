@@ -247,6 +247,50 @@ struct VisionVerticalOffsetEstimatorTests {
         }
     }
 
+    /// Vision can answer a whole number of items for a lookalike list that
+    /// barely moved; the rows must turn that down just as they turn down
+    /// their own whole-item matches.
+    @Test(arguments: [false, true])
+    func aWholeItemVisionOffsetOnALookalikeListThatBarelyMovedIsNoScroll(numbered: Bool) {
+        let height = 600
+        let current = lookalikeList(width: 480, height: height, top: 5, numbered: numbered)
+        let previous = lookalikeList(width: 480, height: height, top: 0, numbered: numbered)
+
+        let offset = VisionVerticalOffsetEstimator(registrar: FixedTranslationRegistrar(y: 445))
+            .estimateDownwardOffset(from: current, to: previous)
+
+        #expect(offset == nil || offset! < height / 10)
+    }
+
+    /// Items that look alike but for their number line up a whole item off
+    /// as often as at the real scroll, only less closely; the real scroll
+    /// must still be found.
+    @Test func aLookalikeListWithNumberedItemsStillStitchesARealScroll() {
+        let height = 600
+        let current = lookalikeList(width: 480, height: height, top: 91, numbered: true)
+        let previous = lookalikeList(width: 480, height: height, top: 0, numbered: true)
+
+        #expect(VisionVerticalOffsetEstimator(registrar: UnavailableTranslationRegistrar())
+            .estimateDownwardOffset(from: current, to: previous) == 91)
+        #expect(VisionVerticalOffsetEstimator(registrar: FixedTranslationRegistrar(y: 91))
+            .estimateDownwardOffset(from: current, to: previous) == 91)
+    }
+
+    /// At screen size the sampled rows of a list can all land in the white
+    /// between items. White space lining up a few rows off is no rival to a
+    /// real scroll, which must still be found.
+    @Test(arguments: [216, 240, 312, 480])
+    func aListAtScreenSizeStitchesARealScroll(scrolled: Int) {
+        let page = SyntheticPage(width: 1400, height: 3000, blankRowsPerItem: 16)
+        let current = page.frame(top: scrolled, height: 1600).image
+        let previous = page.frame(top: 0, height: 1600).image
+
+        #expect(VisionVerticalOffsetEstimator(registrar: UnavailableTranslationRegistrar())
+            .estimateDownwardOffset(from: current, to: previous) == scrolled)
+        #expect(VisionVerticalOffsetEstimator(registrar: FixedTranslationRegistrar(y: CGFloat(scrolled)))
+            .estimateDownwardOffset(from: current, to: previous) == scrolled)
+    }
+
     /// Captured surfaces often pad their rows; the signatures must step by the
     /// image's real stride rather than by its width.
     @Test func paddedRowsAreReadAtTheirRealStride() {
@@ -304,13 +348,21 @@ struct VisionVerticalOffsetEstimatorTests {
         return context.makeImage()!
     }
 
-    /// A list `top` rows down whose items, 40 rows each, all look the same.
-    private func lookalikeList(width: Int, height: Int, top: Int) -> CGImage {
+    /// A list `top` rows down whose items, 40 rows each, all look the same,
+    /// or, when `numbered`, differ only in a narrow number at their left.
+    private func lookalikeList(width: Int, height: Int, top: Int, numbered: Bool = false) -> CGImage {
         var bytes = [UInt8](repeating: 255, count: width * height * 4)
         for row in 0..<height {
+            let item = (top + row) / 40
             let itemRow = (top + row) % 40
             for column in 0..<width where itemRow >= 6 && itemRow < 34 {
                 let offset = (row * width + column) * 4
+                if numbered, column < 24 {
+                    bytes[offset] = UInt8(truncatingIfNeeded: item &* 67)
+                    bytes[offset + 1] = UInt8(truncatingIfNeeded: item &* 151 &+ itemRow)
+                    bytes[offset + 2] = UInt8(truncatingIfNeeded: item &* 29)
+                    continue
+                }
                 bytes[offset] = UInt8(truncatingIfNeeded: itemRow &* 7 &+ column / 9)
                 bytes[offset + 1] = UInt8(truncatingIfNeeded: itemRow &* 13)
                 bytes[offset + 2] = UInt8(truncatingIfNeeded: 200 &- itemRow &* 3)
