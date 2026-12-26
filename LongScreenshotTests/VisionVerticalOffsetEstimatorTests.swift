@@ -231,6 +231,22 @@ struct VisionVerticalOffsetEstimatorTests {
             .estimateDownwardOffset(from: current, to: previous) == 47)
     }
 
+    /// On a list whose items look alike, the rows line up again one item
+    /// further on. A frame that did not move, or moved too little to stitch,
+    /// must not be taken for a scroll of whole items.
+    @Test(arguments: [0, 5])
+    func aListOfLookalikeItemsThatBarelyMovedIsNoScroll(scrolled: Int) {
+        let height = 600
+        let current = lookalikeList(width: 480, height: height, top: scrolled)
+        let previous = lookalikeList(width: 480, height: height, top: 0)
+
+        for registrar in [UnavailableTranslationRegistrar() as any ImageTranslationRegistering, VisionImageTranslationRegistrar()] {
+            let offset = VisionVerticalOffsetEstimator(registrar: registrar)
+                .estimateDownwardOffset(from: current, to: previous)
+            #expect(offset == nil || offset! < height / 10, "\(type(of: registrar)) stitched \(offset!) rows")
+        }
+    }
+
     /// Captured surfaces often pad their rows; the signatures must step by the
     /// image's real stride rather than by its width.
     @Test func paddedRowsAreReadAtTheirRealStride() {
@@ -278,6 +294,26 @@ struct VisionVerticalOffsetEstimatorTests {
                     bytes[offset + 1] = 30
                     bytes[offset + 2] = 30
                 }
+            }
+        }
+        let context = CGContext(
+            data: &bytes, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        return context.makeImage()!
+    }
+
+    /// A list `top` rows down whose items, 40 rows each, all look the same.
+    private func lookalikeList(width: Int, height: Int, top: Int) -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for row in 0..<height {
+            let itemRow = (top + row) % 40
+            for column in 0..<width where itemRow >= 6 && itemRow < 34 {
+                let offset = (row * width + column) * 4
+                bytes[offset] = UInt8(truncatingIfNeeded: itemRow &* 7 &+ column / 9)
+                bytes[offset + 1] = UInt8(truncatingIfNeeded: itemRow &* 13)
+                bytes[offset + 2] = UInt8(truncatingIfNeeded: 200 &- itemRow &* 3)
             }
         }
         let context = CGContext(

@@ -259,7 +259,8 @@ private struct PixelRowOffsetEstimator {
             }
         }
 
-        guard let candidate = best else {
+        guard let candidate = best,
+              !smallOffsetLinesUp(asWellAs: candidate.ratio, below: minimumOffset) else {
             return nil
         }
         let refined = refine(candidate.offset)
@@ -273,6 +274,25 @@ private struct PixelRowOffsetEstimator {
             }
         }
         return (candidate.offset, candidate.matches)
+    }
+
+    /// Whether the frame lines up at least as well where it was, or a few
+    /// rows from there, as at `ratio`. Items that look alike line up again one
+    /// item further on, so a frame that did not move, or moved too little to
+    /// stitch, would otherwise pass for a scroll of whole items.
+    private func smallOffsetLinesUp(asWellAs ratio: Double, below limit: Int) -> Bool {
+        for offset in 0..<limit {
+            let rows = sampleRows(for: offset, maximumCount: Self.sampleCount)
+            guard !rows.isEmpty else {
+                continue
+            }
+            let minimumRequired = Self.minimumMatchCount(for: rows.count)
+            let matches = matchScore(at: offset, rows: rows, required: minimumRequired).matchedCount
+            if matches >= minimumRequired, Double(matches) / Double(rows.count) >= ratio - 1e-6 {
+                return true
+            }
+        }
+        return false
     }
 
     /// Whether the active overlap has enough different rows to judge by, yet

@@ -69,6 +69,36 @@ struct ScrollingCaptureContentUpdateTests {
         #expect(store.capturedHeight == 160)
     }
 
+    /// Finishing while a change made during the pause still waits to be
+    /// captured must capture it first, or the last Page Down is lost.
+    @Test @MainActor func finishingDuringThePauseCapturesTheWaitingChange() async throws {
+        let page = SyntheticPage(width: Self.width, height: 600)
+        let service = CountingCaptureService(frames: [
+            page.frame(top: 0, height: Self.viewportHeight),
+            page.frame(top: 5, height: Self.viewportHeight),
+            page.frame(top: 40, height: Self.viewportHeight)
+        ])
+        let store = ScrollingCaptureStore(
+            captureService: service,
+            offsetEstimator: ScriptedOffsetEstimator(offsets: [0, 40])
+        )
+        defer { store.cancelCapture() }
+
+        try await store.beginCapture(selection: makeSelection())
+        try await waitUntil { store.capturedFrameCount == 1 }
+
+        store.captureAfterContentUpdate()
+        try await waitUntil { service.capturedFrameCount == 1 }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!store.captureAfterContentUpdate())
+
+        var finished: ScrollingCaptureArtifact?
+        store.finishCapture { finished = $0 }
+        try await waitUntil { finished != nil }
+        #expect(finished?.height == 160)
+        finished?.removeTemporaryFiles()
+    }
+
     private func makeSelection() -> ScrollingCaptureSelection {
         ScrollingCaptureSelection(
             displayID: 1,

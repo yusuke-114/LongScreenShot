@@ -127,9 +127,33 @@ final class ScrollingCaptureStore {
             return
         }
 
+        // A change made during the content-capture pause has not been taken
+        // yet; it may be the last scroll, so it is captured before finishing.
+        let needsWaitingFrame = deferredContentCaptureTask != nil
         cancelManualCaptureTask()
-        captureService.stopCapture()
         phase = .processing
+        guard needsWaitingFrame else {
+            finishProcessing(completion: completion)
+            return
+        }
+        let generation = manualCaptureGeneration
+        Task { @MainActor [weak self] in
+            let frame = try? await self?.captureService.captureFrame()
+            guard let self,
+                  self.phase == .processing,
+                  self.manualCaptureGeneration == generation else {
+                return
+            }
+            if let frame {
+                self.outstandingFrameCount += 1
+                self.processor.enqueue(frame)
+            }
+            self.finishProcessing(completion: completion)
+        }
+    }
+
+    private func finishProcessing(completion: @escaping (ScrollingCaptureArtifact?) -> Void) {
+        captureService.stopCapture()
         processor.finish { [weak self] snapshot in
             guard let self else {
                 return
