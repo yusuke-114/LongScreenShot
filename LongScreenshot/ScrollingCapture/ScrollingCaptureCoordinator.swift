@@ -89,7 +89,7 @@ final class ScrollingCaptureCoordinator {
         // Trigger captures from real frame updates as well as scroll-wheel events
         // so scrollbar dragging, PageDown/Space, and anchor jumps also stitch.
         defaultCaptureService?.onContentUpdated = { [weak self] in
-            self?.recordScrollActivity()
+            self?.recordContentUpdate()
         }
         resolvedShortcutManager.onShortcutPressed = { [weak self] in
             self?.startSelection()
@@ -177,6 +177,17 @@ final class ScrollingCaptureCoordinator {
 
     private func recordScrollActivity() {
         store.captureAfterScrollActivity()
+        scheduleSettledCapture()
+    }
+
+    private func recordContentUpdate() {
+        guard store.captureAfterContentUpdate() else {
+            return
+        }
+        scheduleSettledCapture()
+    }
+
+    private func scheduleSettledCapture() {
         settledCaptureTask?.cancel()
         settledCaptureTask = Task { @MainActor [weak self] in
             do {

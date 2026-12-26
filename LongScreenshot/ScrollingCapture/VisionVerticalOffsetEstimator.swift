@@ -15,7 +15,7 @@ protocol VerticalOffsetEstimating {
 }
 
 struct VisionVerticalOffsetEstimator: VerticalOffsetEstimating {
-    private let maximumHorizontalMovement: CGFloat = 5
+    private let maximumHorizontalMovement: CGFloat = 3
     private let minimumOverlapFraction: CGFloat = 0.15
     private let movementDeadZone: CGFloat = 3
     private let minimumConfidence: Float = 0.8
@@ -117,6 +117,11 @@ private struct PixelRowOffsetEstimator {
     private static let sampleCount = 32
     private static let refineSampleCount = 48
     private static let minimumDistinctMatches = 6
+    /// Rows closer than this in every channel count as the same row when
+    /// judging how many different rows lined up.
+    private static let distinctRowTolerance: UInt8 = 6
+    /// Mean channel difference below which an offset is an exact match.
+    private static let exactMatchMAD = 1.0
 
     private let height: Int
     private let currentPixels: [UInt8]
@@ -125,6 +130,7 @@ private struct PixelRowOffsetEstimator {
     private let previousLuma: [Int]
     private let topStaticRows: Int
     private let bottomStaticRows: Int
+    private let hasEnoughDistinctRows: Bool
 
     init(current: CGImage, previous: CGImage) {
         if let sampledCurrent = Self.sampledPixels(for: current),
@@ -143,6 +149,11 @@ private struct PixelRowOffsetEstimator {
             )
             topStaticRows = bands.top
             bottomStaticRows = bands.bottom
+            hasEnoughDistinctRows = Self.hasDistinctRows(
+                sampledCurrent,
+                from: bands.top,
+                to: current.height - bands.bottom
+            )
         } else {
             height = 0
             currentPixels = []
@@ -151,6 +162,7 @@ private struct PixelRowOffsetEstimator {
             previousLuma = []
             topStaticRows = 0
             bottomStaticRows = 0
+            hasEnoughDistinctRows = false
         }
     }
 
@@ -165,19 +177,20 @@ private struct PixelRowOffsetEstimator {
             return bestOffset()?.offset
         }
         let rows = sampleRows(for: candidate, maximumCount: Self.sampleCount)
-        let candidateScore = score(at: candidate, rows: rows)
-        let minimumRequired = Self.minimumMatchCount(for: rows.count)
-        if candidateScore.matchedCount < minimumRequired,
+        let candidateMatches = matchScore(at: candidate, rows: rows).matchedCount
+        if candidateMatches < Self.minimumMatchCount(for: rows.count),
            let best = bestOffset(),
            best.offset != candidate,
-           best.matches >= candidateScore.matchedCount + max(4, rows.count / 3) {
+           best.matches >= candidateMatches + max(4, rows.count / 3) {
             return best.offset
         }
         return refine(candidate)
     }
 
     func bestOffset() -> (offset: Int, matches: Int)? {
-        guard height > 0 else {
+        // A frame with hardly any different rows lines up everywhere, so no
+        // offset could pass the distinct-row check; skip the whole search.
+        guard height > 0, hasEnoughDistinctRows else {
             return nil
         }
 
@@ -196,29 +209,38 @@ private struct PixelRowOffsetEstimator {
                         continue
                     }
                     let minimumRequired = Self.minimumMatchCount(for: rows.count)
-                    var lumaHits = 0
-                    for row in rows where abs(curLuma[row] - prevLuma[row + offset]) <= Int(Self.tolerance) {
-                        lumaHits += 1
+                    let allowedLumaMisses = rows.count - minimumRequired
+                    var lumaMisses = 0
+                    for row in rows where abs(curLuma[row] - prevLuma[row + offset]) > Int(Self.tolerance) {
+                        lumaMisses += 1
+                        if lumaMisses > allowedLumaMisses {
+                            break
+                        }
                     }
-                    guard lumaHits >= minimumRequired else {
+                    guard lumaMisses <= allowedLumaMisses else {
                         continue
                     }
 
-                    let candidateScore = score(at: offset, rows: rows)
+                    let candidateScore = matchScore(at: offset, rows: rows, required: minimumRequired)
                     guard candidateScore.matchedCount >= minimumRequired,
                           candidateScore.distinct >= Self.minimumDistinctMatches else {
                         continue
                     }
                     let ratio = Double(candidateScore.matchedCount) / Double(rows.count)
+                    // The mean difference only breaks ties, so it is worked
+                    // out for offsets that can still win.
+                    if let currentBest = best, ratio < currentBest.ratio - 1e-6 {
+                        continue
+                    }
+                    let meanMAD = meanMAD(at: offset, rows: rows)
                     let isBetter: Bool
                     if let currentBest = best {
-                        isBetter = ratio > currentBest.ratio + 1e-6
-                            || (abs(ratio - currentBest.ratio) <= 1e-6 && candidateScore.meanMAD < currentBest.meanMAD)
+                        isBetter = ratio > currentBest.ratio + 1e-6 || meanMAD < currentBest.meanMAD
                     } else {
                         isBetter = true
                     }
                     if isBetter && !isContradicted(offset) {
-                        best = (offset, candidateScore.matchedCount, ratio, candidateScore.meanMAD)
+                        best = (offset, candidateScore.matchedCount, ratio, meanMAD)
                     }
                 }
             }
@@ -230,7 +252,7 @@ private struct PixelRowOffsetEstimator {
         let refined = refine(candidate.offset)
         if refined != candidate.offset {
             let rows = sampleRows(for: refined, maximumCount: Self.sampleCount)
-            let refinedScore = score(at: refined, rows: rows)
+            let refinedScore = matchScore(at: refined, rows: rows)
             if refinedScore.distinct >= Self.minimumDistinctMatches,
                refinedScore.matchedCount >= Self.minimumMatchCount(for: rows.count),
                !isContradicted(refined) {
@@ -262,6 +284,9 @@ private struct PixelRowOffsetEstimator {
         return present.count >= Self.minimumDistinctMatches && matched.count * 3 < present.count
     }
 
+    /// Nudges `candidate` up to 3 rows either way when a neighbour lines up
+    /// clearly better. An offset whose rows already line up exactly is left
+    /// alone, so a correct Vision answer is never moved.
     private func refine(_ candidate: Int) -> Int {
         let minimumOffset = 4
         let maximumOffset = height - max(2, Int((CGFloat(height) * 0.15).rounded(.up)))
@@ -274,24 +299,32 @@ private struct PixelRowOffsetEstimator {
             return candidate
         }
 
-        var bestOffset = candidate
         let initialRows = sampleRows(for: candidate, maximumCount: Self.refineSampleCount)
-        let initialScore = score(at: candidate, rows: initialRows)
-        var bestRatio = initialRows.isEmpty ? 0 : Double(initialScore.matchedCount) / Double(initialRows.count)
-        var bestMAD = initialScore.meanMAD
+        guard !initialRows.isEmpty else {
+            return candidate
+        }
+        let initialMatches = matchScore(at: candidate, rows: initialRows).matchedCount
+        var bestOffset = candidate
+        var bestRatio = Double(initialMatches) / Double(initialRows.count)
+        var bestMAD = meanMAD(at: candidate, rows: initialRows)
+        if initialMatches == initialRows.count, bestMAD <= Self.exactMatchMAD {
+            return candidate
+        }
 
         for offset in lower...upper where offset != candidate {
             let rows = sampleRows(for: offset, maximumCount: Self.refineSampleCount)
             guard !rows.isEmpty else {
                 continue
             }
-            let candidateScore = score(at: offset, rows: rows)
-            let ratio = Double(candidateScore.matchedCount) / Double(rows.count)
-            if (ratio >= bestRatio - 1e-6 && candidateScore.meanMAD + 0.5 < bestMAD)
-                || (ratio > bestRatio + 1e-6 && candidateScore.meanMAD <= bestMAD + 0.5) {
+            let ratio = Double(matchScore(at: offset, rows: rows).matchedCount) / Double(rows.count)
+            guard ratio >= bestRatio - 1e-6 else {
+                continue
+            }
+            let mad = meanMAD(at: offset, rows: rows)
+            if (mad + 0.5 < bestMAD) || (ratio > bestRatio + 1e-6 && mad <= bestMAD + 0.5) {
                 bestOffset = offset
                 bestRatio = ratio
-                bestMAD = candidateScore.meanMAD
+                bestMAD = mad
             }
         }
         return bestOffset
@@ -315,19 +348,19 @@ private struct PixelRowOffsetEstimator {
         return (1...count).map { start + ($0 * span) / (count + 1) }
     }
 
-    private func score(
+    /// How many of `rows` line up at `offset`, and how many different rows
+    /// those were - a blank page lines up everywhere, so matches alone prove
+    /// nothing. Stops early once `required` matches are out of reach.
+    private func matchScore(
         at offset: Int,
-        rows: [Int]
-    ) -> (matchedCount: Int, distinct: Int, meanMAD: Double) {
-        guard !rows.isEmpty else {
-            return (0, 0, 255)
-        }
+        rows: [Int],
+        required: Int = 0
+    ) -> (matchedCount: Int, distinct: Int) {
         var matchedCount = 0
+        var misses = 0
         var distinct: [Int] = []
         distinct.reserveCapacity(Self.minimumDistinctMatches)
-        var madSum = 0.0
         for row in rows {
-            madSum += rowMAD(row, row + offset)
             guard Self.isAlike(
                 currentPixels,
                 row,
@@ -336,15 +369,55 @@ private struct PixelRowOffsetEstimator {
                 tolerance: Self.tolerance,
                 maxBadColumns: Self.maxOutlierColumns
             ) else {
+                misses += 1
+                if rows.count - misses < required {
+                    return (matchedCount, distinct.count)
+                }
                 continue
             }
             matchedCount += 1
             if distinct.count < Self.minimumDistinctMatches,
-               !distinct.contains(where: { Self.isAlike(currentPixels, row, currentPixels, $0, tolerance: 6, maxBadColumns: 0) }) {
+               !distinct.contains(where: { Self.isAlike(currentPixels, row, currentPixels, $0, tolerance: Self.distinctRowTolerance, maxBadColumns: 0) }) {
                 distinct.append(row)
             }
         }
-        return (matchedCount, distinct.count, madSum / Double(rows.count))
+        return (matchedCount, distinct.count)
+    }
+
+    private func meanMAD(at offset: Int, rows: [Int]) -> Double {
+        guard !rows.isEmpty else {
+            return 255
+        }
+        var total = 0.0
+        for row in rows {
+            total += rowMAD(row, row + offset)
+        }
+        return total / Double(rows.count)
+    }
+
+    /// Whether the scrolling part of the current frame shows enough different
+    /// rows for any offset to be told apart from the others.
+    private static func hasDistinctRows(
+        _ pixels: [UInt8],
+        from start: Int,
+        to end: Int
+    ) -> Bool {
+        let span = end - start
+        guard span > 0 else {
+            return false
+        }
+        let count = min(64, span)
+        var distinct: [Int] = []
+        for sample in 1...count {
+            let row = start + (sample * span) / (count + 1)
+            if !distinct.contains(where: { isAlike(pixels, row, pixels, $0, tolerance: distinctRowTolerance, maxBadColumns: 0) }) {
+                distinct.append(row)
+                if distinct.count >= minimumDistinctMatches {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func rowMAD(_ row: Int, _ otherRow: Int) -> Double {

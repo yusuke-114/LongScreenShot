@@ -29,7 +29,7 @@ final class ScrollingCaptureProcessor: @unchecked Sendable {
 
     init(
         maximumHeight: Int = ScrollingCaptureHeightLimit.maximumHeight,
-        maximumPendingFrameCount: Int = 4,
+        maximumPendingFrameCount: Int = 2,
         processingQueue: DispatchQueue? = nil,
         offsetEstimator: any VerticalOffsetEstimating
     ) {
@@ -77,13 +77,6 @@ final class ScrollingCaptureProcessor: @unchecked Sendable {
         let activeGeneration = generation
         if isProcessing {
             guard pendingFrames.count < maximumPendingFrameCount else {
-                // Evict an interior frame rather than the newest frame so both
-                // the earliest bridge frame and the latest scroll position stay
-                // available during a fast burst, while keeping 1:1 publishes.
-                if maximumPendingFrameCount > 0, !pendingFrames.isEmpty {
-                    pendingFrames.remove(at: pendingFrames.count / 2)
-                    pendingFrames.append(frame)
-                }
                 stateLock.unlock()
                 publish(.failure(ScrollingCaptureError.scrollingTooFast), generation: activeGeneration)
                 return

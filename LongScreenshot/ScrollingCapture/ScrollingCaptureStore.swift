@@ -27,6 +27,10 @@ final class ScrollingCaptureStore {
     /// about 35-45ms to process, so 50ms still leaves the stitcher room, and
     /// the stream only refreshes every 33ms anyway.
     private static let manualCaptureDelay: Duration = .milliseconds(50)
+    /// How long captures driven by changed pixels pause after one stitched
+    /// nothing, so a video or animation in the selection is not captured over
+    /// and over while the page stands still.
+    private static let contentCaptureBackoff: Duration = .seconds(1)
     private let captureService: any ScreenRegionCapturing
     private let maximumHeightOverride: Int?
     private let maximumPendingFrameCount: Int
@@ -34,6 +38,7 @@ final class ScrollingCaptureStore {
     private var lastAcceptedFrameFingerprint: UInt64?
     private var lastIgnoredFrameFingerprint: UInt64?
     private var consecutiveChangedIgnoredFrames = 0
+    private var contentCapturePausedUntil: ContinuousClock.Instant?
     private var completedSnapshot: ScrollingCaptureArtifact?
     private var manualCaptureTask: Task<Void, Never>?
     private var manualCaptureGeneration = 0
@@ -54,7 +59,7 @@ final class ScrollingCaptureStore {
     init(
         captureService: any ScreenRegionCapturing,
         maximumHeight: Int? = nil,
-        maximumPendingFrameCount: Int = 4,
+        maximumPendingFrameCount: Int = 2,
         processingQueue: DispatchQueue? = nil,
         offsetEstimator: (any VerticalOffsetEstimating)? = nil
     ) {
@@ -159,6 +164,18 @@ final class ScrollingCaptureStore {
         }
 
         scheduleManualCapture()
+    }
+
+    /// Captures after the selection changed without a scroll event, as when
+    /// the scrollbar is dragged or Page Down pressed. Returns false while such
+    /// captures are paused because the last one stitched nothing.
+    @discardableResult
+    func captureAfterContentUpdate() -> Bool {
+        if let contentCapturePausedUntil, ContinuousClock.now < contentCapturePausedUntil {
+            return false
+        }
+        captureAfterScrollActivity()
+        return true
     }
 
     private func scheduleManualCapture() {
@@ -306,6 +323,7 @@ final class ScrollingCaptureStore {
         lastAcceptedFrameFingerprint = nil
         lastIgnoredFrameFingerprint = nil
         consecutiveChangedIgnoredFrames = 0
+        contentCapturePausedUntil = nil
     }
 
     private func resumeCaptureAfterProcessingIfNeeded() {
@@ -328,6 +346,7 @@ final class ScrollingCaptureStore {
         lastAcceptedFrameFingerprint = fingerprint
         lastIgnoredFrameFingerprint = nil
         consecutiveChangedIgnoredFrames = 0
+        contentCapturePausedUntil = nil
     }
 
     private func recordIgnoredFrame(_ fingerprint: UInt64) {
@@ -342,6 +361,7 @@ final class ScrollingCaptureStore {
 
         lastIgnoredFrameFingerprint = fingerprint
         consecutiveChangedIgnoredFrames += 1
+        contentCapturePausedUntil = ContinuousClock.now + Self.contentCaptureBackoff
         if consecutiveChangedIgnoredFrames >= 3 {
             captureGuidance = .scrollDownSlowly
             notifyProgressChanged()
