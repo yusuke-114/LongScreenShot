@@ -48,9 +48,15 @@ final class ScrollingCaptureCoordinator {
         clothesLinePreferences: ClothesLinePreferences = ClothesLinePreferences(),
         clothesLine: (() -> any ClothesLineHanging)? = nil
     ) {
-        self.store = store ?? ScrollingCaptureStore(
-            captureService: ScreenRegionCaptureService()
-        )
+        let defaultCaptureService: ScreenRegionCaptureService?
+        if let store {
+            self.store = store
+            defaultCaptureService = nil
+        } else {
+            let service = ScreenRegionCaptureService()
+            self.store = ScrollingCaptureStore(captureService: service)
+            defaultCaptureService = service
+        }
         let resolvedShortcutManager = shortcutManager ?? ScrollingCaptureShortcutManager()
         self.shortcutManager = resolvedShortcutManager
         self.overlayController = overlayController ?? ScrollingCaptureOverlayController()
@@ -79,6 +85,11 @@ final class ScrollingCaptureCoordinator {
         self.store.onMaximumHeightReached = { [weak self] snapshot in
             self?.stopManualScrollMonitoring()
             self?.exportMaximumHeightCapture(snapshot)
+        }
+        // Trigger captures from real frame updates as well as scroll-wheel events
+        // so scrollbar dragging, PageDown/Space, and anchor jumps also stitch.
+        defaultCaptureService?.onContentUpdated = { [weak self] in
+            self?.recordContentUpdate()
         }
         resolvedShortcutManager.onShortcutPressed = { [weak self] in
             self?.startSelection()
@@ -166,6 +177,17 @@ final class ScrollingCaptureCoordinator {
 
     private func recordScrollActivity() {
         store.captureAfterScrollActivity()
+        scheduleSettledCapture()
+    }
+
+    private func recordContentUpdate() {
+        guard store.captureAfterContentUpdate() else {
+            return
+        }
+        scheduleSettledCapture()
+    }
+
+    private func scheduleSettledCapture() {
         settledCaptureTask?.cancel()
         settledCaptureTask = Task { @MainActor [weak self] in
             do {

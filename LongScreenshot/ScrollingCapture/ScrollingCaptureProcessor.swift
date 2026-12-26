@@ -247,7 +247,7 @@ final class ScrollingCaptureProcessor: @unchecked Sendable {
             return (UInt64(image.width) << 32) | UInt64(image.height)
         }
 
-        let sampleCount = min(128, byteCount)
+        let sampleCount = min(512, byteCount)
         let step = max(1, byteCount / sampleCount)
         var fingerprint: UInt64 = 1_469_598_103_934_665_603
         for index in stride(from: 0, to: byteCount, by: step) {
