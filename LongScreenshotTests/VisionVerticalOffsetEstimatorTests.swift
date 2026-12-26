@@ -201,6 +201,36 @@ struct VisionVerticalOffsetEstimatorTests {
         #expect(offset == 47)
     }
 
+    /// A page that does not move while a narrow strip of it animates, like
+    /// a spinner or a video in a sidebar, lines up at every offset outside
+    /// that strip. The strip alone must not pass for content that scrolled.
+    @Test(arguments: [false, true])
+    func aStandingPageWithANarrowAnimationIsNoScroll(overText: Bool) {
+        let width = 960
+        let height = 600
+        let current = animatedStrip(width: width, height: height, stripWidth: 80, phase: 7, overText: overText)
+        let previous = animatedStrip(width: width, height: height, stripWidth: 80, phase: 0, overText: overText)
+
+        for registrar in [UnavailableTranslationRegistrar() as any ImageTranslationRegistering, VisionImageTranslationRegistrar()] {
+            let offset = VisionVerticalOffsetEstimator(registrar: registrar)
+                .estimateDownwardOffset(from: current, to: previous)
+            #expect(offset == nil || offset! < height / 10, "\(type(of: registrar)) stitched \(offset!) rows")
+        }
+    }
+
+    /// A page that is mostly white space keeps most rows in place when it
+    /// scrolls; that must not be taken for a page standing still.
+    @Test func aMostlyWhitePageThatScrollsIsStillAScroll() {
+        let page = SyntheticPage(width: Self.width, height: 600, blankRowsPerItem: 20)
+        let current = page.frame(top: 47, height: Self.viewportHeight).image
+        let previous = page.frame(top: 0, height: Self.viewportHeight).image
+
+        #expect(VisionVerticalOffsetEstimator(registrar: FixedTranslationRegistrar(y: 47))
+            .estimateDownwardOffset(from: current, to: previous) == 47)
+        #expect(VisionVerticalOffsetEstimator(registrar: UnavailableTranslationRegistrar())
+            .estimateDownwardOffset(from: current, to: previous) == 47)
+    }
+
     /// Captured surfaces often pad their rows; the signatures must step by the
     /// image's real stride rather than by its width.
     @Test func paddedRowsAreReadAtTheirRealStride() {
@@ -231,6 +261,32 @@ struct VisionVerticalOffsetEstimatorTests {
     }
 
     // MARK: - Helpers
+
+    /// A white page, or one with lines of text, that stands still while the
+    /// left `stripWidth` columns animate: their colours shift with `phase`.
+    private func animatedStrip(width: Int, height: Int, stripWidth: Int, phase: Int, overText: Bool) -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for row in 0..<height {
+            for column in 0..<width {
+                let offset = (row * width + column) * 4
+                if column < stripWidth {
+                    bytes[offset] = UInt8(truncatingIfNeeded: (row + phase) &* 37)
+                    bytes[offset + 1] = UInt8(truncatingIfNeeded: (row + phase) &* 11 &+ column)
+                    bytes[offset + 2] = UInt8(truncatingIfNeeded: (row + phase) &* 5)
+                } else if overText, row % 24 >= 8, (row &* 31 &+ column &* 17) % 7 == 0 {
+                    bytes[offset] = 30
+                    bytes[offset + 1] = 30
+                    bytes[offset + 2] = 30
+                }
+            }
+        }
+        let context = CGContext(
+            data: &bytes, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )!
+        return context.makeImage()!
+    }
 
     private func padded(_ image: CGImage) -> CGImage {
         let bytesPerRow = image.width * 4 + 64

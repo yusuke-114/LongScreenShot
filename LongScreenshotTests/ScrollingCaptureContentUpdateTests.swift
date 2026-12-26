@@ -40,6 +40,35 @@ struct ScrollingCaptureContentUpdateTests {
         #expect(store.captureAfterContentUpdate())
     }
 
+    /// A scroll made while content updates are paused, say by Page Down
+    /// right after a nudge too small to stitch, must still be captured once
+    /// the pause is over, even if the page stops changing before then.
+    @Test @MainActor func aContentUpdateDuringThePauseIsCapturedWhenItEnds() async throws {
+        let page = SyntheticPage(width: Self.width, height: 600)
+        let service = CountingCaptureService(frames: [
+            page.frame(top: 0, height: Self.viewportHeight),
+            page.frame(top: 5, height: Self.viewportHeight),
+            page.frame(top: 40, height: Self.viewportHeight)
+        ])
+        let store = ScrollingCaptureStore(
+            captureService: service,
+            offsetEstimator: ScriptedOffsetEstimator(offsets: [0, 40])
+        )
+        defer { store.cancelCapture() }
+
+        try await store.beginCapture(selection: makeSelection())
+        try await waitUntil { store.capturedFrameCount == 1 }
+
+        store.captureAfterContentUpdate()
+        try await waitUntil { service.capturedFrameCount == 1 }
+        try await Task.sleep(for: .milliseconds(300))
+
+        // Page Down while paused; the page then stands still.
+        #expect(!store.captureAfterContentUpdate())
+        try await waitUntil(timeout: 3) { store.capturedHeight == 160 }
+        #expect(store.capturedHeight == 160)
+    }
+
     private func makeSelection() -> ScrollingCaptureSelection {
         ScrollingCaptureSelection(
             displayID: 1,

@@ -118,7 +118,9 @@ private struct PixelRowOffsetEstimator {
     private static let refineSampleCount = 48
     private static let minimumDistinctMatches = 6
     /// Rows closer than this in every channel count as the same row when
-    /// judging how many different rows lined up.
+    /// judging how many different rows lined up. They may differ in as many
+    /// columns as a match may miss: a narrow strip that animates on its own
+    /// is not content that scrolled, so it must not make rows different.
     private static let distinctRowTolerance: UInt8 = 6
     /// Mean channel difference below which an offset is an exact match.
     private static let exactMatchMAD = 1.0
@@ -131,6 +133,7 @@ private struct PixelRowOffsetEstimator {
     private let topStaticRows: Int
     private let bottomStaticRows: Int
     private let hasEnoughDistinctRows: Bool
+    private let isStandingStill: Bool
 
     init(current: CGImage, previous: CGImage) {
         if let sampledCurrent = Self.sampledPixels(for: current),
@@ -154,6 +157,12 @@ private struct PixelRowOffsetEstimator {
                 from: bands.top,
                 to: current.height - bands.bottom
             )
+            isStandingStill = Self.standsStill(
+                current: sampledCurrent,
+                previous: sampledPrevious,
+                from: bands.top,
+                to: current.height - bands.bottom
+            )
         } else {
             height = 0
             currentPixels = []
@@ -163,6 +172,7 @@ private struct PixelRowOffsetEstimator {
             topStaticRows = 0
             bottomStaticRows = 0
             hasEnoughDistinctRows = false
+            isStandingStill = false
         }
     }
 
@@ -172,6 +182,9 @@ private struct PixelRowOffsetEstimator {
     func verify(_ candidate: Int) -> Int? {
         guard height > 0, candidate > 0, candidate < height else {
             return candidate
+        }
+        if isStandingStill {
+            return nil
         }
         if isContradicted(candidate) {
             return bestOffset()?.offset
@@ -190,7 +203,7 @@ private struct PixelRowOffsetEstimator {
     func bestOffset() -> (offset: Int, matches: Int)? {
         // A frame with hardly any different rows lines up everywhere, so no
         // offset could pass the distinct-row check; skip the whole search.
-        guard height > 0, hasEnoughDistinctRows else {
+        guard height > 0, hasEnoughDistinctRows, !isStandingStill else {
             return nil
         }
 
@@ -377,7 +390,7 @@ private struct PixelRowOffsetEstimator {
             }
             matchedCount += 1
             if distinct.count < Self.minimumDistinctMatches,
-               !distinct.contains(where: { Self.isAlike(currentPixels, row, currentPixels, $0, tolerance: Self.distinctRowTolerance, maxBadColumns: 0) }) {
+               !distinct.contains(where: { Self.isAlike(currentPixels, row, currentPixels, $0, tolerance: Self.distinctRowTolerance, maxBadColumns: Self.maxOutlierColumns) }) {
                 distinct.append(row)
             }
         }
@@ -395,6 +408,36 @@ private struct PixelRowOffsetEstimator {
         return total / Double(rows.count)
     }
 
+    /// Whether every row lines up with the previous frame where it is, changed
+    /// only in a few columns: a page standing still while a narrow strip of it
+    /// animates. Every row, not most: a page that is mostly white space keeps
+    /// most rows in place when it scrolls. Identical frames do not count, so a
+    /// blank page still leaves the call to Vision.
+    private static func standsStill(
+        current: [UInt8],
+        previous: [UInt8],
+        from start: Int,
+        to end: Int
+    ) -> Bool {
+        let span = end - start
+        guard span > 0 else {
+            return false
+        }
+        let count = min(refineSampleCount, span)
+        var matched = 0
+        var isIdentical = true
+        for sample in 1...count {
+            let row = start + (sample * span) / (count + 1)
+            if isAlike(current, row, previous, row, tolerance: tolerance, maxBadColumns: maxOutlierColumns) {
+                matched += 1
+            }
+            if isIdentical, !isAlike(current, row, previous, row, tolerance: staticRowTolerance, maxBadColumns: 0) {
+                isIdentical = false
+            }
+        }
+        return !isIdentical && matched == count
+    }
+
     /// Whether the scrolling part of the current frame shows enough different
     /// rows for any offset to be told apart from the others.
     private static func hasDistinctRows(
@@ -410,7 +453,7 @@ private struct PixelRowOffsetEstimator {
         var distinct: [Int] = []
         for sample in 1...count {
             let row = start + (sample * span) / (count + 1)
-            if !distinct.contains(where: { isAlike(pixels, row, pixels, $0, tolerance: distinctRowTolerance, maxBadColumns: 0) }) {
+            if !distinct.contains(where: { isAlike(pixels, row, pixels, $0, tolerance: distinctRowTolerance, maxBadColumns: maxOutlierColumns) }) {
                 distinct.append(row)
                 if distinct.count >= minimumDistinctMatches {
                     return true

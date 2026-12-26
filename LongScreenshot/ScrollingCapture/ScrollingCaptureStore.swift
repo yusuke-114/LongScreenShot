@@ -39,6 +39,7 @@ final class ScrollingCaptureStore {
     private var lastIgnoredFrameFingerprint: UInt64?
     private var consecutiveChangedIgnoredFrames = 0
     private var contentCapturePausedUntil: ContinuousClock.Instant?
+    private var deferredContentCaptureTask: Task<Void, Never>?
     private var completedSnapshot: ScrollingCaptureArtifact?
     private var manualCaptureTask: Task<Void, Never>?
     private var manualCaptureGeneration = 0
@@ -168,14 +169,36 @@ final class ScrollingCaptureStore {
 
     /// Captures after the selection changed without a scroll event, as when
     /// the scrollbar is dragged or Page Down pressed. Returns false while such
-    /// captures are paused because the last one stitched nothing.
+    /// captures are paused because the last one stitched nothing; the change
+    /// is then captured once the pause is over.
     @discardableResult
     func captureAfterContentUpdate() -> Bool {
         if let contentCapturePausedUntil, ContinuousClock.now < contentCapturePausedUntil {
+            deferContentCapture(until: contentCapturePausedUntil)
             return false
         }
         captureAfterScrollActivity()
         return true
+    }
+
+    /// A change during the pause may be the last before the page stops, so it
+    /// is remembered and captured when the pause ends rather than dropped.
+    private func deferContentCapture(until deadline: ContinuousClock.Instant) {
+        guard deferredContentCaptureTask == nil else {
+            return
+        }
+        deferredContentCaptureTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(until: deadline, clock: .continuous)
+            } catch {
+                return
+            }
+            guard let self else {
+                return
+            }
+            self.deferredContentCaptureTask = nil
+            self.captureAfterScrollActivity()
+        }
     }
 
     private func scheduleManualCapture() {
@@ -220,6 +243,8 @@ final class ScrollingCaptureStore {
         manualCaptureGeneration += 1
         manualCaptureTask?.cancel()
         manualCaptureTask = nil
+        deferredContentCaptureTask?.cancel()
+        deferredContentCaptureTask = nil
         isManualCapturePending = false
         isManualCaptureInFlight = false
         queuedScrollActivity = false
